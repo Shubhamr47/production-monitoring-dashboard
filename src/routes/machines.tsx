@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import {
   Activity,
@@ -8,11 +8,7 @@ import {
   CheckCircle2,
   ClockAlert,
   Cpu,
-  Flame,
-  Gauge,
-  Sliders,
   Sparkles,
-  Thermometer,
   Wrench,
 } from "lucide-react";
 import {
@@ -44,8 +40,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ChangeoverLog } from "@/components/dashboard/workbook-panels";
 import {
   calculateMachineMetrics,
+  formatIdleHours,
+  chartHourAxisProps,
+  groupRecordsByChartHour,
   type MachineSummary,
 } from "@/lib/production-data";
 
@@ -56,12 +56,22 @@ export const Route = createFileRoute("/machines")({
 function MachinesPage() {
   const { machines, filteredRecords, filteredDowntime } = useProductionData();
   const [selectedMachine, setSelectedMachine] = useState<MachineSummary | null>(null);
+  const selectedHourlyOutput = useMemo(() => {
+    if (!selectedMachine) return [];
+    return groupRecordsByChartHour(
+      filteredRecords.filter((record) => record.machineId === selectedMachine.id),
+    ).map((bucket) => ({
+      time: bucket.time,
+      actual: bucket.records.reduce((sum, record) => sum + record.actual, 0),
+      goodShots: bucket.records.reduce((sum, record) => sum + (typeof record.goodShots === "number" ? record.goodShots : 0), 0),
+    }));
+  }, [filteredRecords, selectedMachine]);
 
   return (
     <div className="space-y-6">
       <PageHeading
         title="HPDC Machine Cells"
-        description="Real-time cell operational status, tonnage capacity, OEE metrics, and downtime diagnostics."
+        description="Machine-level production performance."
       />
 
       <FilterBar />
@@ -102,35 +112,25 @@ function MachinesPage() {
                   </div>
                   <div>
                     <p className="text-[11px] font-medium text-muted-foreground uppercase">Achievement</p>
-                    <p className={`mt-1 text-base font-bold tabular-nums ${metrics.achievementPct >= 90 ? "text-primary" : "text-amber-600"}`}>
+                    <p className="mt-1 text-base font-bold tabular-nums text-foreground">
                       {metrics.achievementPct.toFixed(1)}%
                     </p>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                <div className="grid grid-cols-2 gap-2 text-center text-xs">
                   <div className="rounded border border-border p-2">
-                    <p className="text-[11px] text-muted-foreground">OEE Rate</p>
-                    <p className="mt-0.5 font-bold text-foreground">
-                      {metrics.hasData ? `${metrics.oeePct}%` : "N/A"}
-                    </p>
-                  </div>
-                  <div className="rounded border border-border p-2">
-                    <p className="text-[11px] text-muted-foreground">Downtime</p>
-                    <p className={`mt-0.5 font-semibold ${metrics.downtimeMinutes > 45 ? "text-destructive" : "text-foreground"}`}>
-                      {metrics.downtimeMinutes} min
+                    <p className="text-[11px] text-muted-foreground">Idle Hrs</p>
+                    <p className="mt-0.5 font-semibold text-foreground">
+                      {formatIdleHours(metrics.estimatedDowntimeMinutes)}
                     </p>
                   </div>
                   <div className="rounded border border-border p-2">
                     <p className="text-[11px] text-muted-foreground">Rejections</p>
-                    <p className="mt-0.5 font-semibold text-destructive">{metrics.rejections} pcs</p>
+                    <p className="mt-0.5 font-semibold text-destructive">{metrics.rejections} shots</p>
                   </div>
                 </div>
-
-                <div className="flex items-center justify-between border-t border-border pt-3 text-xs text-muted-foreground">
-                  <span className="flex items-center gap-1.5 font-mono text-[11px]">
-                    <Sliders className="size-3" /> {machine.dieCode}
-                  </span>
+                <div className="flex items-center justify-end border-t border-border pt-3 text-xs text-muted-foreground">
                   <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs text-primary">
                     View Details <ArrowRight className="size-3" />
                   </Button>
@@ -156,7 +156,7 @@ function MachinesPage() {
                       {selectedMachine.name} HPDC Machine Details
                     </DialogTitle>
                     <DialogDescription className="text-xs">
-                      {selectedMachine.tonnage}T Clamping Force · Die Tooling: {selectedMachine.dieCode}
+                      {selectedMachine.tonnage} Metric Tonnes
                     </DialogDescription>
                   </div>
                 </div>
@@ -164,97 +164,33 @@ function MachinesPage() {
               </div>
             </DialogHeader>
 
-            {/* Machine Specs & Parameters */}
-            <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/30 p-4 sm:grid-cols-4">
-              <div className="flex items-center gap-2.5">
-                <Gauge className="size-5 text-primary" />
-                <div>
-                  <p className="text-[11px] text-muted-foreground uppercase">Clamping Force</p>
-                  <p className="text-sm font-semibold">{selectedMachine.clampingForce}</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <Sliders className="size-5 text-indigo-500" />
-                <div>
-                  <p className="text-[11px] text-muted-foreground uppercase">Platen Size</p>
-                  <p className="text-sm font-semibold">{selectedMachine.platenSize}</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <Flame className="size-5 text-orange-500" />
-                <div>
-                  <p className="text-[11px] text-muted-foreground uppercase">Furnace Temp</p>
-                  <p className="text-sm font-semibold">{selectedMachine.furnaceTemp} °C</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <Thermometer className="size-5 text-cyan-500" />
-                <div>
-                  <p className="text-[11px] text-muted-foreground uppercase">Hydraulic Oil</p>
-                  <p className="text-sm font-semibold">{selectedMachine.oilTemp} °C</p>
-                </div>
-              </div>
-            </div>
-
             {/* Performance Hourly Breakdown */}
             <div className="space-y-3">
               <h4 className="text-sm font-semibold text-foreground">Hourly Output on {selectedMachine.name}</h4>
               <div className="h-[200px] w-full rounded-md border border-border p-2">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
-                    data={filteredRecords.filter((r) => r.machineId === selectedMachine.id)}
+                    data={selectedHourlyOutput}
                     margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" vertical={false} opacity={0.3} />
-                    <XAxis dataKey="time" tick={{ fontSize: 11 }} />
+                    <XAxis dataKey="time" {...chartHourAxisProps(selectedHourlyOutput)} />
                     <YAxis tick={{ fontSize: 11 }} />
                     <Tooltip
                       contentStyle={{ backgroundColor: "#1e293b", color: "#fff", borderRadius: "6px", fontSize: "12px" }}
                     />
-                    <Bar dataKey="actual" name="Actual (pcs)" fill="#0284c7" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="goodShots" name="Good Shots" fill="#10b981" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="actual" name="Production (shots)" fill="#0284c7" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="goodShots" name="Actual/OK shots" fill="#10b981" radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
             </div>
 
-            {/* Downtime Records for this machine */}
-            <div className="space-y-2">
-              <h4 className="text-sm font-semibold text-foreground">Downtime Logs for {selectedMachine.name}</h4>
-              <div className="max-h-48 overflow-y-auto rounded-md border border-border">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="bg-muted/50">
-                      <TableHead className="text-xs">Time</TableHead>
-                      <TableHead className="text-xs">Reason</TableHead>
-                      <TableHead className="text-xs">Duration</TableHead>
-                      <TableHead className="text-xs">Diagnostic Note</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredDowntime.filter((d) => d.machineId === selectedMachine.id).length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={4} className="h-16 text-center text-xs text-muted-foreground">
-                          No downtime logged for this machine under current filters.
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      filteredDowntime
-                        .filter((d) => d.machineId === selectedMachine.id)
-                        .map((d) => (
-                          <TableRow key={d.id}>
-                            <TableCell className="text-xs font-mono">{d.time}</TableCell>
-                            <TableCell className="text-xs font-semibold">{d.reason}</TableCell>
-                            <TableCell className="text-xs font-medium text-destructive">{d.duration} mins</TableCell>
-                            <TableCell className="text-xs text-muted-foreground">{d.note}</TableCell>
-                          </TableRow>
-                        ))
-                    )}
-                  </TableBody>
-                </Table>
-              </div>
-            </div>
-
+            {selectedMachine.id === "120t" && (
+              <>
+                <ChangeoverLog />
+              </>
+            )}
             <div className="flex justify-end pt-2">
               <Button onClick={() => setSelectedMachine(null)} variant="outline" size="sm">
                 Close View

@@ -1,6 +1,8 @@
 import {
+  assertStorableRecord,
   demoProductionRecords,
   getRecordIdentity,
+  hydrateRecordMetadata,
   machineIdFromName,
   type ProductionRecord,
 } from "@/lib/production-data";
@@ -20,29 +22,49 @@ export type ImportResultSummary = {
  * Designed with an API-ready interface so it can be swapped with backend endpoints.
  */
 class ProductionService {
+  /** One synchronous startup read, with the existing demo fallback and default persistence. */
+  public initializeRecords(): ProductionRecord[] {
+    let raw = demoProductionRecords;
+    if (typeof window !== "undefined") {
+      try {
+        const stored = localStorage.getItem(STORAGE_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored) as ProductionRecord[];
+          if (Array.isArray(parsed) && parsed.length > 0) raw = parsed;
+        } else {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(raw));
+        }
+      } catch (e) {
+        console.error("Failed to initialize production records in localStorage:", e);
+      }
+    }
+    return raw.map((row) => hydrateRecordMetadata(row));
+  }
+
   /**
    * Load all production records from persistence (or demo data default).
    */
-  public async getRecords(): Promise<ProductionRecord[]> {
-    if (typeof window === "undefined") {
-      return demoProductionRecords;
-    }
-
+  /** Stored rows only. Display aliases are added later and are not written back. */
+  private readRawRecords(): ProductionRecord[] {
+    if (typeof window === "undefined") return demoProductionRecords;
     try {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored) as ProductionRecord[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
     } catch (e) {
       console.error("Failed to read records from localStorage:", e);
     }
-
-    // Default to demo records and persist
-    await this.saveRecords(demoProductionRecords);
     return demoProductionRecords;
+  }
+
+  public async getRecords(): Promise<ProductionRecord[]> {
+    const raw = this.readRawRecords();
+    if (typeof window !== "undefined" && !localStorage.getItem(STORAGE_KEY)) {
+      await this.saveRecords(raw);
+    }
+    return raw.map((row) => hydrateRecordMetadata(row));
   }
 
   /**
@@ -64,7 +86,8 @@ class ProductionService {
   public async addRecord(
     recordData: Omit<ProductionRecord, "id" | "source">
   ): Promise<ProductionRecord> {
-    const existing = await this.getRecords();
+    assertStorableRecord(recordData);
+    const existing = this.readRawRecords();
 
     // Check for duplicate record
     const targetIdentity = getRecordIdentity(recordData);
@@ -87,7 +110,7 @@ class ProductionService {
 
     const updated = [newRecord, ...existing];
     await this.saveRecords(updated);
-    return newRecord;
+    return hydrateRecordMetadata(newRecord);
   }
 
   /**
@@ -97,7 +120,7 @@ class ProductionService {
     id: string,
     updates: Partial<Omit<ProductionRecord, "id" | "source">>
   ): Promise<ProductionRecord> {
-    const existing = await this.getRecords();
+    const existing = [...this.readRawRecords()];
     const index = existing.findIndex((r) => r.id === id);
 
     if (index === -1) {
@@ -105,11 +128,19 @@ class ProductionService {
     }
 
     const current = existing[index];
+    if (!current) throw new Error(`Record with id ${id} not found.`);
     const updatedRecord: ProductionRecord = {
       ...current,
       ...updates,
       machineId: updates.machine ? machineIdFromName(updates.machine) : current.machineId,
     };
+    if (Object.prototype.hasOwnProperty.call(updates, "totalSacrifice")) {
+      const sacrificeFields = ["startupOnShot", "blowHoleCheck", "proofMachining", "concentricityCheck"] as const;
+      sacrificeFields.forEach((field) => {
+        if (!Object.prototype.hasOwnProperty.call(updates, field)) delete updatedRecord[field];
+      });
+    }
+    assertStorableRecord(updatedRecord);
 
     // If identity changed, ensure no collision with another record
     const updatedIdentity = getRecordIdentity(updatedRecord);
@@ -124,14 +155,14 @@ class ProductionService {
 
     existing[index] = updatedRecord;
     await this.saveRecords(existing);
-    return updatedRecord;
+    return hydrateRecordMetadata(updatedRecord);
   }
 
   /**
    * Delete a production record by id.
    */
   public async deleteRecord(id: string): Promise<boolean> {
-    const existing = await this.getRecords();
+    const existing = this.readRawRecords();
     const filtered = existing.filter((r) => r.id !== id);
 
     if (filtered.length === existing.length) {
@@ -148,7 +179,7 @@ class ProductionService {
   public async importRecords(
     incoming: Omit<ProductionRecord, "id" | "source">[]
   ): Promise<ImportResultSummary> {
-    const existing = await this.getRecords();
+    const existing = this.readRawRecords();
     const existingIdentities = new Set(existing.map((r) => getRecordIdentity(r)));
 
     const validNewRecords: ProductionRecord[] = [];
@@ -159,10 +190,14 @@ class ProductionService {
     const batchId = Date.now();
 
     incoming.forEach((item, index) => {
-      // Basic validity check
-      if (!item.date || !item.machine || item.actual < 0 || item.target < 0) {
+      try {
+        if (!item.date?.trim() || !item.shift?.trim() || !item.machine?.trim()) {
+          throw new Error("Date, shift, and machine are required.");
+        }
+        assertStorableRecord(item);
+      } catch (error) {
         invalidCount++;
-        errors.push(`Row ${index + 1}: Missing required fields or negative numbers.`);
+        errors.push(`Row ${index + 1}: ${error instanceof Error ? error.message : "Invalid production values."}`);
         return;
       }
 
@@ -200,7 +235,7 @@ class ProductionService {
    */
   public async resetToDemo(): Promise<ProductionRecord[]> {
     await this.saveRecords(demoProductionRecords);
-    return demoProductionRecords;
+    return demoProductionRecords.map((row) => hydrateRecordMetadata(row));
   }
 }
 

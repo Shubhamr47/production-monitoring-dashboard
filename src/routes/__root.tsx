@@ -3,6 +3,7 @@ import {
   Outlet,
   Link,
   createRootRouteWithContext,
+  redirect,
   useRouter,
   HeadContent,
   Scripts,
@@ -15,6 +16,7 @@ import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { ProductionDataProvider } from "../context/production-data-context";
 import { AppShell } from "../components/dashboard/app-shell";
+import { readDemoSession, redirectTargetForSession } from "../lib/demo-access";
 
 function NotFoundComponent() {
   return (
@@ -84,17 +86,22 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "HPDC Monitor - Manufacturing Production Dashboard" },
-      { name: "description", content: "High Pressure Die Casting Production and Machine Monitoring Dashboard" },
+      { title: "Dolphin Diecast - HPDC Monitor" },
+      { name: "description", content: "Dolphin Diecast high pressure die casting production monitor. Demo sign-in only." },
     ],
     links: [
       {
         rel: "stylesheet",
         href: appCss,
       },
-      { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
+      { rel: "icon", href: "/favicon.png", type: "image/png" },
     ],
   }),
+  beforeLoad: ({ location }) => {
+    if (typeof window === "undefined") return;
+    const target = redirectTargetForSession(readDemoSession(), location.pathname);
+    if (target) throw redirect({ to: target, replace: true });
+  },
   shellComponent: RootShell,
   component: RootComponent,
   notFoundComponent: NotFoundComponent,

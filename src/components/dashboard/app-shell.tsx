@@ -1,18 +1,17 @@
-import { useMemo, useState, type ChangeEvent, type ReactNode } from "react";
-import { Link, useRouterState } from "@tanstack/react-router";
+import { useEffect, useMemo, useState, type ChangeEvent, type ReactNode } from "react";
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   Activity,
   ArrowDownUp,
   ArrowLeftRight,
   ArrowUpDown,
-  CalendarDays,
   Cpu,
   Download,
-  Factory,
   FileSpreadsheet,
   HardHat,
   Layers,
   LayoutDashboard,
+  LogOut,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -29,16 +28,23 @@ import {
   IMPORT_FIELDS,
   demoMachines,
   downloadCsv,
+  normalizeShift,
   inferImportMapping,
   parseWorkbook,
   validateImportedRows,
   type DashboardFilters,
   type ImportField,
   type ImportMapping,
+  type ImportValidationOptions,
+  type ParsedSheet,
   type ProductionRecord,
 } from "@/lib/production-data";
 export { downloadCsv } from "@/lib/production-data";
 import { useProductionData } from "@/context/production-data-context";
+import dolphinLogo from "@/images/logo.png";
+import { DateRangeFilter } from "@/components/dashboard/date-range-filter";
+import { matchesDateFilter } from "@/lib/date-filters";
+import { redirectTargetForSession, ROLE_ACCESS } from "@/lib/demo-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -88,10 +94,13 @@ type NavigationProps = {
 
 function NavigationLinks({ collapsed = false, onNavigate }: NavigationProps) {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const { session } = useProductionData();
+  const pages = session ? ROLE_ACCESS[session.role].pages : [];
+  const items = navItems.filter((item) => (pages as readonly string[]).includes(item.to));
 
   return (
     <nav aria-label="Main navigation" className="grid gap-1">
-      {navItems.map((item) => {
+      {items.map((item) => {
         const isActive = pathname === item.to || (item.to !== "/" && pathname.startsWith(item.to));
         const Icon = item.icon;
         return (
@@ -118,21 +127,22 @@ function NavigationLinks({ collapsed = false, onNavigate }: NavigationProps) {
 
 function Brand({ collapsed = false }: { collapsed?: boolean }) {
   return (
-    <Link to="/" className="flex min-h-12 items-center gap-3 overflow-hidden px-1" aria-label="HPDC Monitor home">
-      <span className="grid size-10 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground">
-        <Factory className="size-5" aria-hidden="true" />
-      </span>
-      {!collapsed && (
-        <span className="min-w-0">
-          <span className="block truncate text-sm font-bold text-foreground">HPDC Monitor</span>
-          <span className="block text-xs text-muted-foreground">Production control</span>
+    <Link to="/" className={`flex min-h-12 items-center overflow-hidden px-1 ${collapsed ? "justify-center" : ""}`} aria-label="Dolphin Diecast home">
+      {collapsed ? (
+        <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md bg-white" aria-hidden="true">
+          <img src={dolphinLogo} alt="" className="h-[38px] w-auto max-w-none" />
         </span>
+      ) : (
+        <img src={dolphinLogo} alt="Dolphin Die Cast — Engineering Intelligent Casting Solutions" className="block h-auto w-full max-w-[218px] object-contain object-left" />
       )}
     </Link>
   );
 }
 
 function SidebarContent({ collapsed = false, onNavigate }: NavigationProps) {
+  const { session } = useProductionData();
+  const access = session ? ROLE_ACCESS[session.role] : null;
+
   return (
     <>
       <div className="border-b border-border px-4 py-4">
@@ -141,26 +151,37 @@ function SidebarContent({ collapsed = false, onNavigate }: NavigationProps) {
       <div className={`flex-1 py-5 ${collapsed ? "px-2" : "px-3"}`}>
         {!collapsed && (
           <p className="mb-3 px-3 text-[11px] font-semibold uppercase text-muted-foreground">
-            Plant floor
+            {access?.navLabel ?? "Plant floor"}
           </p>
         )}
-        <NavigationLinks collapsed={collapsed} onNavigate={onNavigate} />
+        <NavigationLinks collapsed={collapsed} {...(onNavigate ? { onNavigate } : {})} />
       </div>
       <div className={`border-t border-border py-3 ${collapsed ? "px-2" : "px-3"}`}>
         <div className={`flex items-center gap-3 rounded-md bg-muted px-3 py-2.5 ${collapsed ? "justify-center px-2" : ""}`}>
           <span className="grid size-8 shrink-0 place-items-center rounded-full bg-accent text-accent-foreground">
             <HardHat className="size-4" aria-hidden="true" />
           </span>
-          {!collapsed && (
+          {!collapsed && session && access && (
             <span className="min-w-0">
-              <span className="block truncate text-xs font-semibold text-foreground">Shift supervisor</span>
-              <span className="block text-[11px] text-muted-foreground">Plant operations</span>
+              <span className="block truncate text-xs font-semibold text-foreground">{session.displayName}</span>
+              <span className="block text-[11px] text-muted-foreground">{access.label} · demo sign-in</span>
             </span>
           )}
         </div>
       </div>
     </>
   );
+}
+
+type SheetDraft = ParsedSheet & { mapping: ImportMapping };
+
+function validationOptions(sheet: SheetDraft): ImportValidationOptions {
+  return {
+    sheetName: sheet.sheetName,
+    headerRowNumber: Math.max(sheet.headerRowIndex, 0) + 1,
+    headers: sheet.headers,
+    ...(sheet.machineName ? { defaultMachine: sheet.machineName } : {}),
+  };
 }
 
 export function ImportDialog({
@@ -171,18 +192,26 @@ export function ImportDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { importRecords } = useProductionData();
-  const [headers, setHeaders] = useState<string[]>([]);
-  const [worksheetRows, setWorksheetRows] = useState<unknown[][]>([]);
-  const [worksheetName, setWorksheetName] = useState("");
+  const [sheets, setSheets] = useState<SheetDraft[]>([]);
+  const [selected, setSelected] = useState(0);
+  const [skippedSheets, setSkippedSheets] = useState<string[]>([]);
   const [fileName, setFileName] = useState("");
-  const [mapping, setMapping] = useState<ImportMapping | null>(null);
   const [busy, setBusy] = useState(false);
   const [fileError, setFileError] = useState("");
-  const [totalRows, setTotalRows] = useState(0);
-  const validation = useMemo(
-    () => (mapping ? validateImportedRows(worksheetRows, mapping) : null),
-    [mapping, worksheetRows],
+  const selectedSheet = sheets[selected];
+  const sheetResults = useMemo(
+    () => sheets.map((sheet) => ({
+      sheet,
+      validation: validateImportedRows(sheet.rows, sheet.mapping, validationOptions(sheet)),
+    })),
+    [sheets],
   );
+  const validation = sheetResults[selected]?.validation ?? null;
+  const totalValid = sheetResults.reduce((sum, item) => sum + item.validation.valid.length, 0);
+  const mappingBlocked = sheetResults.some((item) => item.validation.requiredMappingMissing.length > 0);
+  const totalRows = selectedSheet
+    ? selectedSheet.rows.filter((row) => row.some((cell) => String(cell ?? "").trim() !== "")).length
+    : 0;
 
   const handleFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0];
@@ -196,16 +225,19 @@ export function ImportDialog({
       return;
     }
     try {
-      const workbook = parseWorkbook(await file.arrayBuffer());
-      setWorksheetName(workbook.sheetName);
-      setHeaders(workbook.headers);
-      setWorksheetRows(workbook.rows);
-      setMapping(inferImportMapping(workbook.headers));
-      setTotalRows(workbook.rows.filter((row) => row.some((cell) => String(cell ?? "").trim() !== "")).length);
+      const workbook = await parseWorkbook(await file.arrayBuffer());
+      const recognized = workbook.sheets
+        .filter((sheet) => sheet.recognized)
+        .map((sheet) => ({ ...sheet, mapping: inferImportMapping(sheet.headers) }));
+      setSheets(recognized);
+      setSkippedSheets(workbook.skippedSheetNames);
+      setSelected(0);
+      if (recognized.length === 0) {
+        setFileError("No production sheet was recognized. Unrelated sheets were skipped.");
+      }
     } catch (error) {
-      setHeaders([]);
-      setWorksheetRows([]);
-      setMapping(null);
+      setSheets([]);
+      setSkippedSheets([]);
       setFileError(error instanceof Error ? error.message : "The workbook could not be read.");
     } finally {
       setBusy(false);
@@ -213,9 +245,10 @@ export function ImportDialog({
   };
 
   const handleImport = async () => {
-    if (!validation || validation.valid.length === 0) return;
+    const rows = sheetResults.flatMap((item) => item.validation.valid);
+    if (rows.length === 0 || mappingBlocked) return;
     try {
-      const result = await importRecords(validation.valid);
+      const result = await importRecords(rows);
       if (result.addedCount > 0) {
         toast.success(
           `Import complete: ${result.addedCount} records added (${result.duplicateCount} duplicates skipped).`
@@ -237,21 +270,20 @@ export function ImportDialog({
   const handleOpenChange = (nextOpen: boolean) => {
     if (!nextOpen) {
       setFileError("");
-      setHeaders([]);
-      setWorksheetRows([]);
-      setMapping(null);
+      setSheets([]);
+      setSkippedSheets([]);
+      setSelected(0);
       setFileName("");
-      setTotalRows(0);
     }
     onOpenChange(nextOpen);
   };
 
   const updateMapping = (field: ImportField, value: string) => {
-    setMapping((current) =>
-      current
-        ? { ...current, [field]: value === "unmapped" ? null : Number(value) }
-        : current,
-    );
+    setSheets((current) => current.map((sheet, index) => (
+      index === selected
+        ? { ...sheet, mapping: { ...sheet.mapping, [field]: value === "unmapped" ? null : Number(value) } }
+        : sheet
+    )));
   };
 
   return (
@@ -263,7 +295,7 @@ export function ImportDialog({
             Import production workbook
           </DialogTitle>
           <DialogDescription className="text-left">
-            Review and map the first worksheet. Imported rows are available only for this browser session.
+            Only the six machine sheets are read. Blank cells stay blank. Invalid rows are not saved.
           </DialogDescription>
         </DialogHeader>
 
@@ -287,15 +319,34 @@ export function ImportDialog({
           )}
           {fileError && <p className="text-sm text-destructive" role="alert">{fileError}</p>}
 
-          {mapping && validation && (
+          {selectedSheet && validation && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2 border-y border-border py-3">
                 <div>
                   <p className="text-sm font-semibold text-foreground">{fileName}</p>
-                  <p className="text-xs text-muted-foreground">Worksheet: {worksheetName}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {sheets.length} production sheet{sheets.length === 1 ? "" : "s"}
+                    {skippedSheets.length > 0 ? ` · skipped ${skippedSheets.join(", ")}` : ""}
+                  </p>
                 </div>
-                <Badge variant="secondary">{totalRows} rows found</Badge>
+                <Badge variant="secondary">{totalValid} valid rows</Badge>
               </div>
+
+              {sheets.length > 1 && (
+                <div className="flex flex-wrap gap-2">
+                  {sheets.map((sheet, index) => (
+                    <Button
+                      key={sheet.sheetName}
+                      type="button"
+                      size="sm"
+                      variant={index === selected ? "default" : "outline"}
+                      onClick={() => setSelected(index)}
+                    >
+                      {sheet.sheetName}
+                    </Button>
+                  ))}
+                </div>
+              )}
 
               <section aria-labelledby="column-mapping-title">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -307,7 +358,9 @@ export function ImportDialog({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={() => setMapping(inferImportMapping(headers))}
+                    onClick={() => setSheets((current) => current.map((sheet, index) => (
+                      index === selected ? { ...sheet, mapping: inferImportMapping(sheet.headers) } : sheet
+                    )))}
                     className="gap-1.5"
                   >
                     <ArrowLeftRight className="size-3.5" aria-hidden="true" /> Auto-map
@@ -317,10 +370,10 @@ export function ImportDialog({
                   {IMPORT_FIELDS.map((field) => (
                     <div className="grid gap-1.5" key={field.key}>
                       <label className="text-xs font-medium text-muted-foreground" htmlFor={`map-${field.key}`}>
-                        {field.label}{field.required ? " *" : ""}
+                        {field.label}{field.required && !(field.key === "machine" && selectedSheet.machineName) ? " *" : ""}
                       </label>
                       <Select
-                        value={mapping[field.key] === null ? "unmapped" : String(mapping[field.key])}
+                        value={selectedSheet.mapping[field.key] === null ? "unmapped" : String(selectedSheet.mapping[field.key])}
                         onValueChange={(value) => updateMapping(field.key, value)}
                       >
                         <SelectTrigger id={`map-${field.key}`} aria-label={`${field.label} column`} className="h-9">
@@ -328,7 +381,7 @@ export function ImportDialog({
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="unmapped">Not mapped</SelectItem>
-                          {headers.map((header, index) => (
+                          {selectedSheet.headers.map((header, index) => (
                             <SelectItem value={String(index)} key={`${index}-${header}`}>
                               Column {index + 1} · {header || "Blank heading"}
                             </SelectItem>
@@ -340,9 +393,18 @@ export function ImportDialog({
                 </div>
               </section>
 
-              {validation.requiredMappingMissing.length > 0 ? (
+              {selectedSheet.machineName && (
+                <p className="text-xs text-muted-foreground">
+                  {selectedSheet.sheetName}: machine {selectedSheet.machineName} is used when the machine column is unmapped. Header row {selectedSheet.headerRowIndex + 1}.
+                </p>
+              )}
+
+              {mappingBlocked ? (
                 <p className="text-sm text-destructive" role="alert">
-                  Map the required columns: {validation.requiredMappingMissing.join(", ")}.
+                  Map the required columns: {sheetResults
+                    .filter((item) => item.validation.requiredMappingMissing.length > 0)
+                    .map((item) => `${item.sheet.sheetName} (${item.validation.requiredMappingMissing.join(", ")})`)
+                    .join("; ")}.
                 </p>
               ) : (
                 <div className="grid gap-2">
@@ -351,7 +413,7 @@ export function ImportDialog({
                     <span className={validation.issues.length ? "text-destructive" : "text-muted-foreground"}>
                       {validation.issues.length} skipped
                     </span>
-                    <span className="text-muted-foreground">of {totalRows} rows</span>
+                    <span className="text-muted-foreground">of {totalRows} rows on {selectedSheet.sheetName}</span>
                   </div>
                   {validation.issues.length > 0 && (
                     <p className="text-xs text-muted-foreground" role="status">
@@ -370,15 +432,15 @@ export function ImportDialog({
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        {headers.slice(0, 8).map((header, index) => (
+                        {selectedSheet.headers.slice(0, 8).map((header, index) => (
                           <TableHead key={`${index}-${header}`} className="whitespace-nowrap">{header || `Column ${index + 1}`}</TableHead>
                         ))}
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {worksheetRows.slice(0, 5).map((row, rowIndex) => (
+                      {selectedSheet.rows.slice(0, 5).map((row, rowIndex) => (
                         <TableRow key={rowIndex}>
-                          {headers.slice(0, 8).map((_, colIndex) => (
+                          {selectedSheet.headers.slice(0, 8).map((_, colIndex) => (
                             <TableCell key={colIndex} className="max-w-40 truncate whitespace-nowrap">
                               {String(row[colIndex] ?? "—")}
                             </TableCell>
@@ -397,10 +459,10 @@ export function ImportDialog({
             <Button
               type="button"
               onClick={handleImport}
-              disabled={!validation || validation.valid.length === 0 || validation.requiredMappingMissing.length > 0}
+              disabled={totalValid === 0 || mappingBlocked}
             >
               <Upload className="size-4" aria-hidden="true" />
-              Add {validation?.valid.length ?? 0} rows to session
+              Add {totalValid} rows
             </Button>
           </div>
         </div>
@@ -461,7 +523,31 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
-  const { importedCount, manualCount } = useProductionData();
+  const { importedCount, manualCount, session, sessionReady, logout, permissions } = useProductionData();
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const renderedPath = useRouterState({
+    select: (state) => state.matches.at(-1)?.pathname ?? state.location.pathname,
+  });
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!sessionReady) return;
+    const target = redirectTargetForSession(session, pathname);
+    if (target) navigate({ to: target, replace: true });
+  }, [sessionReady, session, pathname, navigate]);
+
+  const showLogin = sessionReady && !session && pathname === "/login" && renderedPath === "/login";
+  const showApp = Boolean(
+    sessionReady &&
+    session &&
+    redirectTargetForSession(session, pathname) == null &&
+    redirectTargetForSession(session, renderedPath) == null,
+  );
+
+  if (showLogin) return <>{children}</>;
+  if (!showApp || !session) return <div className="min-h-screen bg-background" />;
+
+  const access = ROLE_ACCESS[session.role];
 
   return (
     <div className="flex min-h-screen bg-background text-foreground">
@@ -497,14 +583,6 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               <Menu />
             </Button>
-            <div className="hidden min-w-0 items-center gap-2 sm:flex">
-              <span className="grid size-8 place-items-center rounded-md bg-primary/10 text-primary">
-                <Factory className="size-4" aria-hidden="true" />
-              </span>
-              <span className="truncate text-sm font-semibold">HPDC plant floor</span>
-              <span className="hidden text-muted-foreground lg:inline">/</span>
-              <span className="hidden text-xs text-muted-foreground lg:inline">Production control</span>
-            </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
@@ -514,25 +592,33 @@ export function AppShell({ children }: { children: ReactNode }) {
               {importedCount > 0 && <span className="text-muted-foreground">+{importedCount} imp</span>}
               {manualCount > 0 && <span className="text-primary font-semibold">+{manualCount} man</span>}
             </div>
-            <Button type="button" variant="outline" size="sm" onClick={() => setImportOpen(true)}>
-              <Upload className="size-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Import Excel</span>
-              <span className="sm:hidden">Import</span>
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => setResetOpen(true)}
-              className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-              title="Reset to original demo data"
-            >
-              <RotateCcw className="size-3.5" />
-              <span className="hidden md:inline">Reset Demo</span>
-            </Button>
-            <span className="hidden size-9 place-items-center rounded-full border border-border bg-muted text-xs font-semibold sm:grid" aria-label="Supervisor profile">
-              OP
+            {permissions.importRecords && (
+              <Button type="button" variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+                <Upload className="size-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Import Excel</span>
+                <span className="sm:hidden">Import</span>
+              </Button>
+            )}
+            {permissions.deleteRecords && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setResetOpen(true)}
+                className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                title="Reset to original demo data"
+              >
+                <RotateCcw className="size-3.5" />
+                <span className="hidden md:inline">Reset Demo</span>
+              </Button>
+            )}
+            <span className="hidden text-xs font-medium sm:inline" aria-label="Signed-in role">
+              {access.label}
             </span>
+            <Button type="button" variant="outline" size="sm" onClick={logout}>
+              <LogOut className="size-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Log out</span>
+            </Button>
           </div>
         </header>
 
@@ -561,7 +647,7 @@ export function PageHeading({
   actions,
 }: {
   title: string;
-  description: string;
+  description?: string;
   actions?: ReactNode;
 }) {
   return (
@@ -569,7 +655,7 @@ export function PageHeading({
       <div className="min-w-0">
         <p className="mb-1 text-xs font-semibold uppercase text-primary">HPDC production</p>
         <h1 className="text-2xl font-bold text-foreground sm:text-[1.75rem]">{title}</h1>
-        <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{description}</p>
+        {description ? <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{description}</p> : null}
       </div>
       {actions}
     </div>
@@ -591,8 +677,7 @@ export function FilterBar({
   const records = propRecords ?? context.records;
   const { allParts, resetFilters, filteredRecords } = context;
 
-  const dates = Array.from(new Set(records.map((record) => record.date))).sort((a, b) => b.localeCompare(a));
-  const shifts = Array.from(new Set(records.map((record) => record.shift))).sort();
+  const shifts = Array.from(new Set(records.map((record) => normalizeShift(record.shift)).filter(Boolean))).sort();
   const parts = allParts && allParts.length > 0 ? allParts : Array.from(new Set(records.map((r) => r.part))).filter(Boolean);
 
   const hasActiveFilters = filters.date !== "all" || filters.shift !== "all" || filters.machine !== "all" || (filters.part && filters.part !== "all");
@@ -604,18 +689,7 @@ export function FilterBar({
       </span>
       <label className="grid min-w-[140px] gap-1.5 text-xs font-medium text-muted-foreground">
         Date
-        <Select value={filters.date} onValueChange={(date) => onChange({ ...filters, date })}>
-          <SelectTrigger aria-label="Filter by date" className="h-9 bg-background text-xs text-foreground">
-            <CalendarDays className="mr-1.5 size-3.5 text-muted-foreground" aria-hidden="true" />
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All Dates</SelectItem>
-            {dates.map((date) => (
-              <SelectItem key={date} value={date}>{formatDate(date)}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <DateRangeFilter value={filters.date} onChange={(date) => onChange({ ...filters, date })} />
       </label>
       <label className="grid min-w-[125px] gap-1.5 text-xs font-medium text-muted-foreground">
         Shift (A/B)
@@ -683,8 +757,8 @@ export function useDashboardFilters(records: ProductionRecord[]) {
   const visibleRecords = useMemo(
     () => records.filter((record) => {
       return (
-        (filters.date === "all" || record.date === filters.date) &&
-        (filters.shift === "all" || record.shift === filters.shift) &&
+        matchesDateFilter(record.date, filters.date) &&
+        (filters.shift === "all" || normalizeShift(record.shift) === normalizeShift(filters.shift)) &&
         (filters.machine === "all" || record.machineId === filters.machine) &&
         (filters.part === "all" || record.part === filters.part)
       );
@@ -719,7 +793,7 @@ export function MetricCard({
         <div className="min-w-0">
           <p className="text-xs font-medium text-muted-foreground sm:text-sm">{label}</p>
           <p className="mt-2 truncate text-2xl font-bold text-foreground tabular-nums">{value}</p>
-          <p className="mt-1 text-xs text-muted-foreground">{detail}</p>
+          {detail ? <p className="mt-1 text-xs text-muted-foreground">{detail}</p> : null}
         </div>
         <span className={`grid size-9 shrink-0 place-items-center rounded-md ${tone}`}>
           <Icon className="size-4" aria-hidden="true" />
@@ -747,6 +821,7 @@ export function DataTable<T extends { id: string }>({
   filename = "hpdc-report.csv",
   searchValue,
   headerActions,
+  allowExport = true,
 }: {
   title: string;
   description?: string;
@@ -757,10 +832,13 @@ export function DataTable<T extends { id: string }>({
   filename?: string;
   searchValue?: (row: T) => string;
   headerActions?: ReactNode;
+  allowExport?: boolean;
 }) {
+  const pageSize = 50;
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<keyof T | null>(null);
   const [sortDirection, setSortDirection] = useState(1);
+  const [pageIndex, setPageIndex] = useState(0);
   const filteredRows = useMemo(() => {
     const query = search.trim().toLowerCase();
     const matches = rows.filter((row) => {
@@ -779,6 +857,12 @@ export function DataTable<T extends { id: string }>({
     });
   }, [columns, rows, search, searchValue, sortDirection, sortKey]);
 
+  useEffect(() => setPageIndex(0), [rows, search, sortKey, sortDirection]);
+
+  const pageCount = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+  const currentPage = Math.min(pageIndex, pageCount - 1);
+  const visibleRows = filteredRows.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+
   const sortBy = (column: DataColumn<T>) => {
     if (sortKey === column.key) setSortDirection((value) => value * -1);
     else {
@@ -787,9 +871,9 @@ export function DataTable<T extends { id: string }>({
     }
   };
 
-  const exportRows = filteredRows.map((row) => Object.fromEntries(
+  const handleExport = () => downloadCsv(filteredRows.map((row) => Object.fromEntries(
     columns.map((column) => [column.label, column.exportValue ? column.exportValue(row) : String(row[column.key] ?? "")]),
-  ));
+  )), filename);
 
   return (
     <Card className="rounded-md border-border shadow-none">
@@ -801,16 +885,18 @@ export function DataTable<T extends { id: string }>({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {headerActions}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => downloadCsv(exportRows, filename)}
-              disabled={filteredRows.length === 0}
-            >
-              <Download className="size-4" aria-hidden="true" />
-              Export CSV
-            </Button>
+            {allowExport && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleExport}
+                disabled={filteredRows.length === 0}
+              >
+                <Download className="size-4" aria-hidden="true" />
+                Export CSV
+              </Button>
+            )}
           </div>
         </div>
         <div className="relative w-full sm:max-w-xs">
@@ -856,7 +942,7 @@ export function DataTable<T extends { id: string }>({
                     <p className="mt-2 text-sm text-muted-foreground">{emptyText}</p>
                   </TableCell>
                 </TableRow>
-              ) : filteredRows.map((row) => (
+              ) : visibleRows.map((row) => (
                 <TableRow key={row.id}>
                   {columns.map((column) => (
                     <TableCell key={String(column.key)} className="whitespace-nowrap px-4 py-3 text-sm">
@@ -870,14 +956,28 @@ export function DataTable<T extends { id: string }>({
         </div>
         <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
           <span>{filteredRows.length} of {rows.length} records</span>
-          {sortKey && <span>Sorted {sortDirection > 0 ? "ascending" : "descending"}</span>}
+          <div className="flex items-center gap-3">
+            {sortKey && <span>Sorted {sortDirection > 0 ? "ascending" : "descending"}</span>}
+            {filteredRows.length > pageSize && (
+              <div className="flex items-center gap-1.5" aria-label="Table pagination">
+                <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={currentPage === 0} onClick={() => setPageIndex(currentPage - 1)}>
+                  Previous
+                </Button>
+                <span className="min-w-[5rem] text-center">Page {currentPage + 1} of {pageCount}</span>
+                <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={currentPage >= pageCount - 1} onClick={() => setPageIndex(currentPage + 1)}>
+                  Next
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
       </CardContent>
     </Card>
   );
 }
 
-export function formatNumber(value: number): string {
+export function formatNumber(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   return new Intl.NumberFormat("en-US").format(value);
 }
 

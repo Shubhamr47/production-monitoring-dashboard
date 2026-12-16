@@ -14,7 +14,6 @@ import {
   demoDowntimeEvents,
   demoMachines,
   demoParts,
-  demoProductionRecords,
   filterDowntimeEvents,
   filterProductionRecords,
   type CalculatedKPIs,
@@ -23,6 +22,15 @@ import {
   type MachineSummary,
   type ProductionRecord,
 } from "@/lib/production-data";
+import {
+  authenticateDemo,
+  lockedPermissions,
+  permissionsForRole,
+  readDemoSession,
+  writeDemoSession,
+  type DemoPermissions,
+  type DemoSession,
+} from "@/lib/demo-access";
 import {
   productionService,
   type ImportResultSummary,
@@ -48,81 +56,90 @@ type ProductionDataContextValue = {
   resetToDemoData: () => Promise<void>;
   importedCount: number;
   manualCount: number;
+  session: DemoSession | null;
+  sessionReady: boolean;
+  login: (username: string, password: string) => string | null;
+  logout: () => void;
+  permissions: DemoPermissions;
 };
 
 const ProductionDataContext = createContext<ProductionDataContextValue | undefined>(undefined);
 
 export function ProductionDataProvider({ children }: PropsWithChildren) {
-  const [records, setRecords] = useState<ProductionRecord[]>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const stored = localStorage.getItem("hpdc_production_records_v2");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        }
-      } catch (e) {
-        console.error("Error reading localStorage initial state:", e);
-      }
-    }
-    return demoProductionRecords;
-  });
+  const [records, setRecords] = useState<ProductionRecord[]>(() => productionService.initializeRecords());
 
   const [downtimeEvents] = useState<DowntimeEvent[]>(() => demoDowntimeEvents);
   const [machines] = useState<MachineSummary[]>(() => demoMachines);
   const [filters, setFilters] = useState<DashboardFilters>(defaultFilters);
+  const [session, setSession] = useState<DemoSession | null>(null);
+  const [sessionReady, setSessionReady] = useState(false);
 
-  // Sync state with service on mount
   useEffect(() => {
-    let isMounted = true;
-    productionService.getRecords().then((loaded) => {
-      if (isMounted && loaded.length > 0) {
-        setRecords(loaded);
-      }
-    });
-    return () => {
-      isMounted = false;
-    };
+    setSession(readDemoSession());
+    setSessionReady(true);
   }, []);
 
+  const login = useCallback((username: string, password: string) => {
+    const next = authenticateDemo(username, password);
+    if (!next) return "Username or password is incorrect.";
+    setSession(next);
+    writeDemoSession(next);
+    return null;
+  }, []);
+
+  const logout = useCallback(() => {
+    setSession(null);
+    writeDemoSession(null);
+  }, []);
+
+  const permissions = useMemo(
+    () => (session ? permissionsForRole(session.role) : lockedPermissions),
+    [session],
+  );
+
   const addRecord = useCallback(async (recordData: Omit<ProductionRecord, "id" | "source">) => {
+    if (!permissions.addRecords) throw new Error("This role cannot add records.");
     const created = await productionService.addRecord(recordData);
     setRecords((prev) => [created, ...prev]);
     return created;
-  }, []);
+  }, [permissions.addRecords]);
 
   const updateRecord = useCallback(
     async (id: string, updates: Partial<Omit<ProductionRecord, "id" | "source">>) => {
+      if (!permissions.editRecords) throw new Error("This role cannot edit records.");
       const updated = await productionService.updateRecord(id, updates);
       setRecords((prev) => prev.map((r) => (r.id === id ? updated : r)));
       return updated;
     },
-    []
+    [permissions.editRecords]
   );
 
   const deleteRecord = useCallback(async (id: string) => {
+    if (!permissions.deleteRecords) throw new Error("This role cannot delete records.");
     const success = await productionService.deleteRecord(id);
     if (success) {
       setRecords((prev) => prev.filter((r) => r.id !== id));
     }
     return success;
-  }, []);
+  }, [permissions.deleteRecords]);
 
   const importRecords = useCallback(
     async (incoming: Omit<ProductionRecord, "id" | "source">[]) => {
+      if (!permissions.importRecords) throw new Error("This role cannot import records.");
       const result = await productionService.importRecords(incoming);
       const reloaded = await productionService.getRecords();
       setRecords(reloaded);
       return result;
     },
-    []
+    [permissions.importRecords]
   );
 
   const resetToDemoData = useCallback(async () => {
+    if (!permissions.deleteRecords) throw new Error("This role cannot delete records.");
     const fresh = await productionService.resetToDemo();
     setRecords(fresh);
     setFilters(defaultFilters);
-  }, []);
+  }, [permissions.deleteRecords]);
 
   const updateFilter = useCallback(
     <K extends keyof DashboardFilters>(key: K, value: DashboardFilters[K]) => {
@@ -146,8 +163,8 @@ export function ProductionDataProvider({ children }: PropsWithChildren) {
   );
 
   const kpis = useMemo(
-    () => calculateKPIs(filteredRecords, filteredDowntime),
-    [filteredRecords, filteredDowntime]
+    () => calculateKPIs(filteredRecords, filteredDowntime, records),
+    [filteredRecords, filteredDowntime, records]
   );
 
   const allParts = useMemo(() => {
@@ -191,6 +208,11 @@ export function ProductionDataProvider({ children }: PropsWithChildren) {
         resetToDemoData,
         importedCount,
         manualCount,
+        session,
+        sessionReady,
+        login,
+        logout,
+        permissions,
       }}
     >
       {children}

@@ -22,6 +22,9 @@ import {
 } from "recharts";
 
 import { useProductionData } from "@/context/production-data-context";
+import { OCTOBER_OPERATOR_PLAN } from "@/lib/october-operator-plan";
+import { operatorPlanTotals, totalActualOverTotalPlan } from "@/lib/operator-performance";
+import { rejectionCount } from "@/lib/production-data";
 import {
   DataTable,
   FilterBar,
@@ -33,6 +36,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 export const Route = createFileRoute("/operators")({
   component: OperatorsPage,
@@ -46,9 +50,11 @@ type OperatorMetric = {
   target: number;
   actual: number;
   goodShots: number;
+  offShots: number;
   rejections: number;
-  achievementPct: number;
+  achievementPct: number | null;
   qualityPct: number;
+  rejectionRate: number;
 };
 
 function OperatorsPage() {
@@ -63,8 +69,9 @@ function OperatorsPage() {
       target: number;
       actual: number;
       goodShots: number;
-      opRej: number;
-      qaRej: number;
+      goodBase: number;
+      offShots: number;
+      rejections: number;
     }>();
 
     filteredRecords.forEach((r) => {
@@ -76,25 +83,31 @@ function OperatorsPage() {
         target: 0,
         actual: 0,
         goodShots: 0,
-        opRej: 0,
-        qaRej: 0,
+        goodBase: 0,
+        offShots: 0,
+        rejections: 0,
       };
 
       existing.machines.add(r.machine);
       existing.shifts.add(r.shift);
       existing.target += r.target;
       existing.actual += r.actual;
-      existing.goodShots += r.goodShots;
-      existing.opRej += r.operatorRejections;
-      existing.qaRej += r.qaRejections;
+      if (typeof r.goodShots === "number") {
+        existing.goodShots += r.goodShots;
+        existing.goodBase += r.actual;
+      }
+      existing.offShots += typeof r.offShots === "number" ? r.offShots : 0;
+      existing.rejections += rejectionCount(r);
       map.set(op, existing);
     });
 
     const list: OperatorMetric[] = [];
     map.forEach((item, name) => {
-      const rejections = item.opRej + item.qaRej;
-      const achievementPct = item.target > 0 ? Number(((item.actual / item.target) * 100).toFixed(1)) : 0;
-      const qualityPct = item.actual > 0 ? Number(((item.goodShots / item.actual) * 100).toFixed(1)) : 0;
+      const rejections = item.rejections;
+      const performance = totalActualOverTotalPlan(item.target, item.actual);
+      const achievementPct = performance == null ? null : Number((performance * 100).toFixed(1));
+      const qualityPct = item.goodBase > 0 ? Number(((item.goodShots / item.goodBase) * 100).toFixed(1)) : 0;
+      const rejectionRate = item.actual > 0 ? Number(((rejections / item.actual) * 100).toFixed(1)) : 0;
 
       list.push({
         id: `op-${name.toLowerCase().replace(/\s+/g, "-")}`,
@@ -104,20 +117,23 @@ function OperatorsPage() {
         target: item.target,
         actual: item.actual,
         goodShots: item.goodShots,
+        offShots: item.offShots,
         rejections,
         achievementPct,
         qualityPct,
+        rejectionRate,
       });
     });
 
-    return list.sort((a, b) => b.achievementPct - a.achievementPct);
+    return list.sort((a, b) => (b.achievementPct ?? -1) - (a.achievementPct ?? -1));
   }, [filteredRecords]);
 
   // Overall statistics
-  const topPerformer = operatorData[0]?.name || "N/A";
-  const avgAchievement = operatorData.length > 0
-    ? (operatorData.reduce((sum, o) => sum + o.achievementPct, 0) / operatorData.length).toFixed(1)
-    : "0.0";
+  const topPerformer = operatorData.find((operator) => operator.achievementPct != null)?.name || "N/A";
+  const ratedOperators = operatorData.filter((operator) => operator.achievementPct != null);
+  const avgAchievement = ratedOperators.length > 0
+    ? (ratedOperators.reduce((sum, o) => sum + (o.achievementPct ?? 0), 0) / ratedOperators.length).toFixed(1)
+    : "—";
   const totalOpActual = operatorData.reduce((sum, o) => sum + o.actual, 0);
 
   const columns = useMemo(() => [
@@ -162,25 +178,37 @@ function OperatorsPage() {
     },
     {
       key: "achievementPct" as keyof OperatorMetric,
-      label: "Achievement %",
+      label: "Performance (production / target)",
       render: (o: OperatorMetric) => (
-        <span className={`tabular-nums font-bold ${o.achievementPct >= 90 ? "text-primary" : "text-amber-600"}`}>
-          {o.achievementPct}%
+        <span className="tabular-nums font-bold text-foreground">
+          {o.achievementPct == null ? "—" : `${o.achievementPct}%`}
         </span>
       ),
-      sortValue: (o: OperatorMetric) => o.achievementPct,
+      sortValue: (o: OperatorMetric) => o.achievementPct ?? -1,
     },
     {
       key: "rejections" as keyof OperatorMetric,
-      label: "Rejections",
+      label: "Recorded rejections",
       render: (o: OperatorMetric) => (
-        <span className="tabular-nums font-medium text-destructive">{o.rejections} pcs</span>
+        <span className="tabular-nums font-medium text-destructive">{o.rejections} shots</span>
       ),
       sortValue: (o: OperatorMetric) => o.rejections,
     },
     {
+      key: "offShots" as keyof OperatorMetric,
+      label: "Off shots",
+      render: (o: OperatorMetric) => <span className="tabular-nums">{formatNumber(o.offShots)}</span>,
+      sortValue: (o: OperatorMetric) => o.offShots,
+    },
+    {
+      key: "rejectionRate" as keyof OperatorMetric,
+      label: "Rejection rate",
+      render: (o: OperatorMetric) => <span className="tabular-nums font-medium">{o.rejectionRate}%</span>,
+      sortValue: (o: OperatorMetric) => o.rejectionRate,
+    },
+    {
       key: "qualityPct" as keyof OperatorMetric,
-      label: "Yield Score",
+      label: "Shot yield",
       render: (o: OperatorMetric) => (
         <span className="tabular-nums text-xs font-medium text-emerald-600 dark:text-emerald-400">
           {o.qualityPct}%
@@ -197,9 +225,11 @@ function OperatorsPage() {
       "Shift": o.shift,
       "Production Target": o.target,
       "Actual Production": o.actual,
-      "Achievement %": `${o.achievementPct}%`,
-      "Rejections (pcs)": o.rejections,
-      "Yield Score %": `${o.qualityPct}%`,
+      "Performance (production / target) %": o.achievementPct == null ? "" : `${o.achievementPct}%`,
+      "Off shots": o.offShots,
+      "Rejections (shots)": o.rejections,
+      "Rejection rate %": `${o.rejectionRate}%`,
+      "Shot yield %": `${o.qualityPct}%`,
     }));
     downloadCsv(rows, `hpdc-operator-performance-${Date.now()}.csv`);
   };
@@ -208,7 +238,7 @@ function OperatorsPage() {
     <div className="space-y-6">
       <PageHeading
         title="Shift Operator Performance"
-        description="Individual casting efficiency, output volume, target attainment, and scrap accountability per machine cell."
+        description="October workbook is separate from production records."
         actions={
           <Button onClick={handleExport} size="sm" variant="outline" className="gap-1.5 text-xs">
             <Download className="size-3.5" /> Export Operator CSV
@@ -223,19 +253,19 @@ function OperatorsPage() {
         <MetricCard
           label="Active Operators"
           value={String(operatorData.length)}
-          detail="On plant floor roster"
+          detail=""
           icon={Users}
           accent="primary"
         />
         <MetricCard
           label="Top Performer"
           value={topPerformer}
-          detail="Highest target attainment"
+          detail="Highest production / target"
           icon={Award}
           accent="primary"
         />
         <MetricCard
-          label="Average Achievement"
+          label="Average performance"
           value={`${avgAchievement}%`}
           detail="Across active shifts"
           icon={TrendingUp}
@@ -244,17 +274,60 @@ function OperatorsPage() {
         <MetricCard
           label="Operator Total Cast"
           value={formatNumber(totalOpActual)}
-          detail="Verified finished shots"
+          detail="shots"
           icon={UserCheck}
           accent="primary"
         />
       </div>
 
+      <Card className="rounded-md border-border shadow-none">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-semibold">October 2026 operator workbook</CardTitle>
+          <p className="text-xs text-muted-foreground">Plan / actual. Blank cells are omitted.</p>
+        </CardHeader>
+        <CardContent className="px-0 pb-0">
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="text-xs">Employee</TableHead>
+                  {OCTOBER_OPERATOR_PLAN[0]?.machines.map((machine) => (
+                    <TableHead key={machine.machine} className="text-xs">{machine.machine}</TableHead>
+                  ))}
+                  <TableHead className="text-xs text-right">Total plan</TableHead>
+                  <TableHead className="text-xs text-right">Total actual</TableHead>
+                  <TableHead className="text-xs text-right">Performance</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {OCTOBER_OPERATOR_PLAN.map((row) => {
+                  const totals = operatorPlanTotals(row);
+                  return (
+                    <TableRow key={row.serial ?? row.name}>
+                      <TableCell className="text-xs font-semibold">{row.name}</TableCell>
+                      {row.machines.map((machine) => (
+                        <TableCell key={machine.machine} className="text-xs tabular-nums">
+                          {machine.plan == null && machine.actual == null ? "—" : `${machine.plan ?? "—"} / ${machine.actual ?? "—"}`}
+                        </TableCell>
+                      ))}
+                      <TableCell className="text-right text-xs tabular-nums">{totals.totalPlan ?? "—"}</TableCell>
+                      <TableCell className="text-right text-xs tabular-nums">{totals.totalActual ?? "—"}</TableCell>
+                      <TableCell className="text-right text-xs font-semibold tabular-nums">
+                        {totals.performance == null ? "—" : `${(totals.performance * 100).toFixed(2)}%`}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+
       {/* Operator Target vs Actual Chart */}
       <Card className="rounded-md border-border shadow-none">
         <CardHeader className="pb-2">
           <CardTitle className="text-sm font-semibold">Operator Production Attainment</CardTitle>
-          <p className="text-xs text-muted-foreground">Target vs Actual shots produced per shift operator</p>
         </CardHeader>
         <CardContent className="pt-2">
           <div className="h-[260px] w-full">
@@ -266,8 +339,8 @@ function OperatorsPage() {
                 <Tooltip
                   contentStyle={{ backgroundColor: "#1e293b", color: "#fff", borderRadius: "6px", fontSize: "12px" }}
                 />
-                <Bar dataKey="target" name="Target (pcs)" fill="#cbd5e1" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="actual" name="Actual (pcs)" fill="#0284c7" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="target" name="Target (shots)" fill="#cbd5e1" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="actual" name="Production (shots)" fill="#0284c7" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -277,7 +350,7 @@ function OperatorsPage() {
       {/* Operator Searchable Performance Table */}
       <DataTable
         title="Operator Productivity Leaderboard"
-        description="Filterable operator efficiency table showing assigned press, shift, target, and rejections."
+        description="Production and quality metrics by operator."
         rows={operatorData}
         columns={columns}
         searchPlaceholder="Search operator name, machine, shift..."

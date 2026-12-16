@@ -35,14 +35,22 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import type { ProductionRecord } from "@/lib/production-data";
+import { downloadClientWorkbook, plungerLifeByRecordId, productionRecordExportRows, rejectionCount, shiftGroupKey, shiftShotBalances, type ProductionRecord } from "@/lib/production-data";
 
 export const Route = createFileRoute("/production")({
   component: ProductionPage,
 });
 
 function ProductionPage() {
-  const { filteredRecords, kpis, deleteRecord } = useProductionData();
+  const { filteredRecords, records, kpis, deleteRecord, permissions } = useProductionData();
+  const shiftBalances = useMemo(() => {
+    const map = new Map<string, number | null>();
+    shiftShotBalances(records).forEach((row) => {
+      map.set(shiftGroupKey(row), row.shortageExcess);
+    });
+    return map;
+  }, [records]);
+  const plungerLife = useMemo(() => plungerLifeByRecordId(records), [records]);
 
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -109,7 +117,7 @@ function ProductionPage() {
     },
     {
       key: "target" as keyof ProductionRecord,
-      label: "Target",
+      label: "Target (shots)",
       render: (r: ProductionRecord) => (
         <span className="tabular-nums font-medium text-muted-foreground text-xs">{formatNumber(r.target)}</span>
       ),
@@ -117,7 +125,7 @@ function ProductionPage() {
     },
     {
       key: "actual" as keyof ProductionRecord,
-      label: "Actual",
+      label: "Production (shots)",
       render: (r: ProductionRecord) => (
         <span className="tabular-nums font-bold text-foreground text-xs">{formatNumber(r.actual)}</span>
       ),
@@ -125,7 +133,7 @@ function ProductionPage() {
     },
     {
       key: "goodShots" as keyof ProductionRecord,
-      label: "Good Shots",
+      label: "Actual/OK shots",
       render: (r: ProductionRecord) => (
         <span className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400 text-xs">
           {formatNumber(r.goodShots)}
@@ -135,16 +143,26 @@ function ProductionPage() {
     },
     {
       key: "operatorRejections" as keyof ProductionRecord,
-      label: "Rejections",
+      label: "Recorded rejections",
+      render: (r: ProductionRecord) => (
+        <span className="tabular-nums text-destructive font-semibold text-xs">
+          {rejectionCount(r)}
+        </span>
+      ),
+      sortValue: (r: ProductionRecord) => rejectionCount(r),
+    },
+    {
+      key: "machineCounterShots" as keyof ProductionRecord,
+      label: "Shift ±",
       render: (r: ProductionRecord) => {
-        const total = r.operatorRejections + r.qaRejections;
+        const value = shiftBalances.get(shiftGroupKey(r));
         return (
-          <span className="tabular-nums text-destructive font-semibold text-xs">
-            {total}
+          <span className="tabular-nums text-xs" title="Shift shortage/excess. Positive is excess, negative is shortage.">
+            {value == null ? "—" : formatNumber(value)}
           </span>
         );
       },
-      sortValue: (r: ProductionRecord) => r.operatorRejections + r.qaRejections,
+      sortValue: (r: ProductionRecord) => shiftBalances.get(shiftGroupKey(r)) ?? 0,
     },
     {
       key: "id" as keyof ProductionRecord,
@@ -152,7 +170,7 @@ function ProductionPage() {
       render: (r: ProductionRecord) => {
         const ach = r.target > 0 ? (r.actual / r.target) * 100 : 0;
         return (
-          <span className={`tabular-nums font-bold text-xs ${ach >= 90 ? "text-primary" : "text-amber-600"}`}>
+          <span className="tabular-nums font-bold text-xs">
             {ach.toFixed(1)}%
           </span>
         );
@@ -174,79 +192,88 @@ function ProductionPage() {
       label: "Actions",
       render: (r: ProductionRecord) => (
         <div className="flex items-center gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 text-muted-foreground hover:text-foreground"
-            title="Edit record"
-            onClick={() => setEditingRecord(r)}
-          >
-            <Edit2 className="size-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 text-muted-foreground hover:text-destructive"
-            title="Delete record"
-            onClick={() => setDeletingRecord(r)}
-          >
-            <Trash2 className="size-3.5" />
-          </Button>
+          {permissions.editRecords && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-7 text-muted-foreground hover:text-foreground"
+              title="Edit record"
+              onClick={() => setEditingRecord(r)}
+            >
+              <Edit2 className="size-3.5" />
+            </Button>
+          )}
+          {permissions.deleteRecords && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-7 text-muted-foreground hover:text-destructive"
+              title="Delete record"
+              onClick={() => setDeletingRecord(r)}
+            >
+              <Trash2 className="size-3.5" />
+            </Button>
+          )}
         </div>
       ),
     },
-  ], []);
+  ].filter((column) => column.label !== "Actions" || permissions.editRecords || permissions.deleteRecords), [permissions.editRecords, permissions.deleteRecords, shiftBalances]);
 
   const handleExportAll = () => {
-    const rows = filteredRecords.map((r) => ({
-      "Date": r.date,
-      "Time Slot": r.time,
-      "Machine": r.machine,
-      "Operator": r.operator,
-      "Shift": r.shift,
-      "Part / Item Code": r.part,
-      "Target (pcs)": r.target,
-      "Actual (pcs)": r.actual,
-      "Good Shots": r.goodShots,
-      "Rejections": r.operatorRejections + r.qaRejections,
-      "Achievement %": r.target > 0 ? `${((r.actual / r.target) * 100).toFixed(1)}%` : "0%",
-      "Source": r.source,
-    }));
-    downloadCsv(rows, `hpdc-production-log-${Date.now()}.csv`);
+    downloadCsv(productionRecordExportRows(filteredRecords), `hpdc-production-log-${Date.now()}.csv`);
+  };
+
+  const handleExportWorkbook = async () => {
+    await downloadClientWorkbook(records, `hpdc-october-layout-${Date.now()}.xlsx`, filteredRecords);
   };
 
   return (
     <div className="space-y-6">
       <PageHeading
         title="Hourly Production Records"
-        description="Shift-wise casting counts, good shots, verified scrap, and real-time shop floor entry."
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              onClick={() => setAddModalOpen(true)}
-              size="sm"
-              className="gap-1.5 text-xs font-semibold"
-            >
-              <Plus className="size-4" /> Add Record
-            </Button>
-            <Button
-              onClick={() => setImportModalOpen(true)}
-              size="sm"
-              variant="outline"
-              className="gap-1.5 text-xs font-medium"
-            >
-              <Upload className="size-3.5" /> Import Excel
-            </Button>
-            <Button
-              onClick={handleExportAll}
-              size="sm"
-              variant="ghost"
-              className="gap-1.5 text-xs border border-border"
-            >
-              <Download className="size-3.5" /> Export CSV
-            </Button>
+            {permissions.addRecords && (
+              <Button
+                onClick={() => setAddModalOpen(true)}
+                size="sm"
+                className="gap-1.5 text-xs font-semibold"
+              >
+                <Plus className="size-4" /> Add Record
+              </Button>
+            )}
+            {permissions.importRecords && (
+              <Button
+                onClick={() => setImportModalOpen(true)}
+                size="sm"
+                variant="outline"
+                className="gap-1.5 text-xs font-medium"
+              >
+                <Upload className="size-3.5" /> Import Excel
+              </Button>
+            )}
+            {permissions.exportRecords && (
+              <Button
+                onClick={handleExportAll}
+                size="sm"
+                variant="ghost"
+                className="gap-1.5 text-xs border border-border"
+              >
+                <Download className="size-3.5" /> Export CSV
+              </Button>
+            )}
+            {permissions.exportRecords && (
+              <Button
+                onClick={handleExportWorkbook}
+                size="sm"
+                variant="ghost"
+                className="gap-1.5 text-xs border border-border"
+              >
+                <Download className="size-3.5" /> Export Excel
+              </Button>
+            )}
           </div>
         }
       />
@@ -256,44 +283,44 @@ function ProductionPage() {
       {/* Summary KPI Strip */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
         <MetricCard
-          label="Filtered Actual Output"
+          label="Filtered Production (shots)"
           value={formatNumber(kpis.totalProduction)}
           detail={`Target: ${formatNumber(kpis.productionTarget)}`}
           icon={Boxes}
           accent="primary"
         />
         <MetricCard
-          label="Good Shots Yield"
+          label="Actual/OK shots"
           value={formatNumber(kpis.goodShots)}
-          detail={`${((kpis.goodShots / (kpis.totalProduction || 1)) * 100).toFixed(1)}% acceptance`}
+          detail={kpis.totalProduction > 0 ? `Shot yield ${kpis.qualityPct}%.` : "No production shots"}
           icon={CheckCircle2}
           accent="primary"
         />
         <MetricCard
           label="Total Rejections"
           value={formatNumber(kpis.totalRejections)}
-          detail={`${kpis.rejectionRate}% rejection rate`}
+          detail={`${kpis.rejectionRate}% of production shots`}
           icon={ShieldAlert}
           accent={kpis.totalRejections > 100 ? "danger" : "warning"}
         />
         <MetricCard
           label="Overall Achievement"
           value={`${kpis.achievementPct}%`}
-          detail={kpis.achievementPct >= 90 ? "Target Attained" : "Under Planned"}
+          detail=""
           icon={Activity}
-          accent={kpis.achievementPct >= 90 ? "primary" : "warning"}
+          accent="info"
         />
       </div>
 
       {/* Production Records Table with CRUD */}
       <DataTable
         title="Production Telemetry Log"
-        description="Add, edit, and review verified hourly logs. Changes immediately reflect across all dashboard pages."
         rows={filteredRecords}
         columns={columns}
         searchPlaceholder="Search machine, operator, part code, shift, time..."
         filename="hpdc-hourly-production.csv"
-        searchValue={(r) => `${r.machine} ${r.operator} ${r.part} ${r.shift} ${r.date} ${r.time} ${r.source}`}
+        allowExport={permissions.exportRecords}
+        searchValue={(r) => `${r.machine} ${r.operator} ${r.shiftSupervisor ?? ""} ${r.part} ${r.itemCode ?? ""} ${r.shift} ${r.date} ${r.time} ${r.source}`}
       />
 
       {/* Add / Edit Record Dialog */}

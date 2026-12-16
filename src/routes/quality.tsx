@@ -38,7 +38,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { ProductionRecord } from "@/lib/production-data";
+import { aggregateRejectionReasons, chartHourAxisProps, groupRecordsByChartHour, rejectionCount, shiftItemGroupKey, shiftItemTotals, type ProductionRecord } from "@/lib/production-data";
 
 export const Route = createFileRoute("/quality")({
   component: QualityPage,
@@ -51,9 +51,17 @@ function QualityPage() {
   const machineRejectionData = useMemo(() => {
     return machines.map((m) => {
       const records = filteredRecords.filter((r) => r.machineId === m.id);
-      const opRej = records.reduce((sum, r) => sum + r.operatorRejections, 0);
-      const qaRej = records.reduce((sum, r) => sum + r.qaRejections, 0);
-      const totalRej = opRej + qaRej;
+      let opRej = 0;
+      let qaRej = 0;
+      let formulaRej = 0;
+      records.forEach((r) => {
+        if (typeof r.rejectedShots === "number") formulaRej += r.rejectedShots;
+        else {
+          opRej += r.operatorRejections;
+          qaRej += r.qaRejections;
+        }
+      });
+      const totalRej = opRej + qaRej + formulaRej;
       const actual = records.reduce((sum, r) => sum + r.actual, 0);
       const rate = actual > 0 ? Number(((totalRej / actual) * 100).toFixed(1)) : 0;
 
@@ -61,6 +69,7 @@ function QualityPage() {
         name: m.name,
         operatorRejections: opRej,
         qaRejections: qaRej,
+        formulaRejections: formulaRej,
         totalRejections: totalRej,
         actual,
         rate,
@@ -70,18 +79,46 @@ function QualityPage() {
 
   // Hourly Rejection Trends
   const rejectionTrends = useMemo(() => {
-    const map = new Map<string, { time: string; opRej: number; qaRej: number; good: number }>();
-    filteredRecords.forEach((r) => {
-      const existing = map.get(r.time) || { time: r.time, opRej: 0, qaRej: 0, good: 0 };
-      existing.opRej += r.operatorRejections;
-      existing.qaRej += r.qaRejections;
-      existing.good += r.goodShots;
-      map.set(r.time, existing);
+    return groupRecordsByChartHour(filteredRecords).map((bucket) => {
+      const row = { time: bucket.time, opRej: 0, qaRej: 0, formulaRej: 0, good: 0 };
+      for (const record of bucket.records) {
+        if (typeof record.rejectedShots === "number") row.formulaRej += record.rejectedShots;
+        else {
+          row.opRej += record.operatorRejections;
+          row.qaRej += record.qaRejections;
+        }
+        row.good += typeof record.goodShots === "number" ? record.goodShots : 0;
+      }
+      return row;
     });
-    return Array.from(map.values()).sort((a, b) => a.time.localeCompare(b.time));
   }, [filteredRecords]);
 
+  const reasonBreakdown = useMemo(
+    () => aggregateRejectionReasons(filteredRecords).map((row) => ({ id: row.reasonCode, ...row })),
+    [filteredRecords],
+  );
+
+  const reasonColumns = useMemo(() => [
+    {
+      key: "label" as const,
+      label: "Reason",
+      render: (row: { label: string }) => <span className="text-xs">{row.label}</span>,
+      sortValue: (row: { label: string }) => row.label,
+    },
+    {
+      key: "quantity" as const,
+      label: "Shots",
+      render: (row: { quantity: number }) => <span className="tabular-nums text-xs font-semibold">{formatNumber(row.quantity)}</span>,
+      sortValue: (row: { quantity: number }) => row.quantity,
+    },
+  ], []);
+
   // Table columns
+  const itemTotals = useMemo(
+    () => new Map(shiftItemTotals(filteredRecords).map((row) => [shiftItemGroupKey(row), row])),
+    [filteredRecords],
+  );
+
   const columns = useMemo(() => [
     {
       key: "time" as keyof ProductionRecord,
@@ -109,7 +146,7 @@ function QualityPage() {
     },
     {
       key: "goodShots" as keyof ProductionRecord,
-      label: "Good Shots",
+      label: "Actual/OK shots",
       render: (r: ProductionRecord) => (
         <span className="tabular-nums font-bold text-emerald-600 dark:text-emerald-400">
           {formatNumber(r.goodShots)}
@@ -121,7 +158,7 @@ function QualityPage() {
       key: "operatorRejections" as keyof ProductionRecord,
       label: "Operator Rej.",
       render: (r: ProductionRecord) => (
-        <span className="tabular-nums font-medium text-amber-600">{r.operatorRejections}</span>
+        <span className="tabular-nums font-medium text-amber-600">{typeof r.operatorRejections === "number" ? r.operatorRejections : "—"}</span>
       ),
       sortValue: (r: ProductionRecord) => r.operatorRejections,
     },
@@ -129,7 +166,7 @@ function QualityPage() {
       key: "qaRejections" as keyof ProductionRecord,
       label: "QA Rej.",
       render: (r: ProductionRecord) => (
-        <span className="tabular-nums font-medium text-destructive">{r.qaRejections}</span>
+        <span className="tabular-nums font-medium text-destructive">{typeof r.qaRejections === "number" ? r.qaRejections : "—"}</span>
       ),
       sortValue: (r: ProductionRecord) => r.qaRejections,
     },
@@ -137,41 +174,51 @@ function QualityPage() {
       key: "id" as keyof ProductionRecord,
       label: "Rejection %",
       render: (r: ProductionRecord) => {
-        const rej = r.operatorRejections + r.qaRejections;
-        const rate = r.actual > 0 ? (rej / r.actual) * 100 : 0;
+        const rate = itemTotals.get(shiftItemGroupKey(r))?.rejectionPct ?? null;
         return (
-          <span className={`tabular-nums font-semibold ${rate > 3.0 ? "text-destructive" : "text-foreground"}`}>
-            {rate.toFixed(1)}%
+          <span className={`tabular-nums font-semibold ${rate != null && rate > 3.0 ? "text-destructive" : "text-foreground"}`}>
+            {rate == null ? "—" : `${rate}%`}
           </span>
         );
       },
-      sortValue: (r: ProductionRecord) => {
-        const rej = r.operatorRejections + r.qaRejections;
-        return r.actual > 0 ? rej / r.actual : 0;
-      },
+      sortValue: (r: ProductionRecord) => itemTotals.get(shiftItemGroupKey(r))?.rejectionPct ?? 0,
     },
     {
       key: "operator" as keyof ProductionRecord,
       label: "Inspected By / Operator",
       sortValue: (r: ProductionRecord) => r.operator,
     },
-  ], []);
+  ], [itemTotals]);
 
   const handleExport = () => {
     const rows = filteredRecords.map((r) => {
-      const rej = r.operatorRejections + r.qaRejections;
-      const rate = r.actual > 0 ? ((rej / r.actual) * 100).toFixed(1) : "0.0";
+      const group = itemTotals.get(shiftItemGroupKey(r));
+      const rej = rejectionCount(r);
       return {
         "Date": r.date,
         "Time": r.time,
         "Machine": r.machine,
         "Part": r.part,
         "Total Production": r.actual,
-        "Good Production": r.goodShots,
+        "Actual/OK shots": r.goodShots,
         "Operator Rejections": r.operatorRejections,
         "QA Rejections": r.qaRejections,
-        "Total Rejections": rej,
-        "Rejection Rate %": `${rate}%`,
+        "Total Rejections (shots)": group?.totalRejections ?? rej,
+        "Rejection Rate %": group?.rejectionPct == null ? "" : `${group.rejectionPct}%`,
+        "Off shots": typeof r.offShots === "number" ? r.offShots : "",
+        "Reason rows": (r.rejectionEntries ?? []).map((entry) => `${entry.reasonCode}:${entry.quantity}`).join("; "),
+        "Rejection comment": r.rejectionComment ?? "",
+        "Reason total (shots)": r.reasonRejectionTotal ?? "",
+        "Startup on shot": r.startupOnShot ?? "",
+        "Blow hole check": r.blowHoleCheck ?? "",
+        "Proof machining": r.proofMachining ?? "",
+        "Concentricity check": r.concentricityCheck ?? "",
+        "Total sacrifice (shots)": r.totalSacrifice ?? "",
+        "Rework quantity (shots)": r.reworkQuantity ?? "",
+        "Rework reason": r.reworkReason ?? "",
+        "NC quantity (shots)": r.ncQuantity ?? "",
+        "Total NC (shots)": group?.totalNC ?? "",
+        "Actual + NC (shots)": group?.actualPlusNC ?? "",
         "Operator": r.operator,
       };
     });
@@ -182,7 +229,6 @@ function QualityPage() {
     <div className="space-y-6">
       <PageHeading
         title="Quality & Defect Telemetry"
-        description="Comprehensive QA scrap analysis, visual inspection rejects, porosity verification, and machine rejection rates."
         actions={
           <Button onClick={handleExport} size="sm" variant="outline" className="gap-1.5 text-xs">
             <Download className="size-3.5" /> Export Quality CSV
@@ -202,25 +248,25 @@ function QualityPage() {
           accent="primary"
         />
         <MetricCard
-          label="Good Production"
+          label="Actual/OK shots"
           value={formatNumber(kpis.goodShots)}
-          detail={`${((kpis.goodShots / (kpis.totalProduction || 1)) * 100).toFixed(1)}% Yield`}
+          detail={kpis.totalProduction > 0 ? `${kpis.qualityPct}% shot yield.` : "No production shots"}
           icon={CheckCircle2}
           accent="primary"
         />
         <MetricCard
           label="Rejected Production"
           value={formatNumber(kpis.totalRejections)}
-          detail="Scrap parts total"
+          detail="Recorded rejections"
           icon={AlertOctagon}
           accent="danger"
         />
         <MetricCard
           label="Rejection Rate"
           value={`${kpis.rejectionRate}%`}
-          detail="Standard Target: < 2.5%"
+          detail=""
           icon={Percent}
-          accent={kpis.rejectionRate > 2.5 ? "danger" : "primary"}
+          accent="info"
         />
         <MetricCard
           label="Operator Rejections"
@@ -244,7 +290,6 @@ function QualityPage() {
         <Card className="rounded-md border-border shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold">Machine-wise Rejection Distribution</CardTitle>
-            <p className="text-xs text-muted-foreground">Operator visual scrap vs QA laboratory rejections per machine</p>
           </CardHeader>
           <CardContent className="pt-2">
             <div className="h-[280px] w-full">
@@ -257,8 +302,11 @@ function QualityPage() {
                     contentStyle={{ backgroundColor: "#1e293b", color: "#fff", borderRadius: "6px", fontSize: "12px" }}
                   />
                   <Legend wrapperStyle={{ fontSize: "12px", paddingTop: "10px" }} />
-                  <Bar dataKey="operatorRejections" name="Operator Scrap (pcs)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="qaRejections" name="QA Rejection (pcs)" fill="#ef4444" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="operatorRejections" name="Operator Scrap (shots)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="qaRejections" name="QA Rejection (shots)" fill="#ef4444" radius={[4, 4, 0, 0]} />
+                  {machineRejectionData.some((row) => row.formulaRejections > 0) && (
+                    <Bar dataKey="formulaRejections" name="Recorded rejections" fill="#b45309" radius={[4, 4, 0, 0]} />
+                  )}
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -269,14 +317,13 @@ function QualityPage() {
         <Card className="rounded-md border-border shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold">Defect Volume Trend by Time Slot</CardTitle>
-            <p className="text-xs text-muted-foreground">Hourly occurrence of scrap casting events</p>
           </CardHeader>
           <CardContent className="pt-2">
             <div className="h-[280px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={rejectionTrends} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} opacity={0.3} />
-                  <XAxis dataKey="time" tick={{ fontSize: 11 }} />
+                  <XAxis dataKey="time" {...chartHourAxisProps(rejectionTrends)} />
                   <YAxis tick={{ fontSize: 11 }} />
                   <Tooltip
                     contentStyle={{ backgroundColor: "#1e293b", color: "#fff", borderRadius: "6px", fontSize: "12px" }}
@@ -284,6 +331,9 @@ function QualityPage() {
                   <Legend wrapperStyle={{ fontSize: "12px", paddingTop: "10px" }} />
                   <Line type="monotone" dataKey="opRej" name="Operator Rejections" stroke="#f59e0b" strokeWidth={2} dot={{ r: 3 }} />
                   <Line type="monotone" dataKey="qaRej" name="QA Rejections" stroke="#ef4444" strokeWidth={2} dot={{ r: 3 }} />
+                  {rejectionTrends.some((row) => row.formulaRej > 0) && (
+                    <Line type="monotone" dataKey="formulaRej" name="Recorded rejections" stroke="#b45309" strokeWidth={2} dot={{ r: 3 }} />
+                  )}
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -291,10 +341,20 @@ function QualityPage() {
         </Card>
       </div>
 
+      <DataTable
+        title="Reason-wise rejections"
+        description="Records without reason rows are omitted."
+        rows={reasonBreakdown}
+        columns={reasonColumns}
+        searchPlaceholder="Search reason..."
+        emptyText="No reason-wise rejections are saved for the current filters."
+        filename="hpdc-reason-rejections.csv"
+        searchValue={(row) => `${row.label} ${row.reasonCode}`}
+      />
+
       {/* Rejection Inspection Table */}
       <DataTable
         title="Quality Inspection Log"
-        description="Detailed record of shots, good castings, and scrap classification per shift."
         rows={filteredRecords}
         columns={columns}
         searchPlaceholder="Search machine, part, operator..."

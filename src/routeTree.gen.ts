@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as DowntimeRouteImport } from './routes/downtime'
+import { Route as LoginRouteImport } from './routes/login'
 import { Route as MachinesRouteImport } from './routes/machines'
 import { Route as OperatorsRouteImport } from './routes/operators'
 import { Route as ProductionRouteImport } from './routes/production'
@@ -25,6 +26,11 @@ const IndexRoute = IndexRouteImport.update({
 const DowntimeRoute = DowntimeRouteImport.update({
   id: '/downtime',
   path: '/downtime',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
 const MachinesRoute = MachinesRouteImport.update({
@@ -56,6 +62,7 @@ const ReportsRoute = ReportsRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/downtime': typeof DowntimeRoute
+  '/login': typeof LoginRoute
   '/machines': typeof MachinesRoute
   '/operators': typeof OperatorsRoute
   '/production': typeof ProductionRoute
@@ -65,6 +72,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/downtime': typeof DowntimeRoute
+  '/login': typeof LoginRoute
   '/machines': typeof MachinesRoute
   '/operators': typeof OperatorsRoute
   '/production': typeof ProductionRoute
@@ -75,6 +83,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/downtime': typeof DowntimeRoute
+  '/login': typeof LoginRoute
   '/machines': typeof MachinesRoute
   '/operators': typeof OperatorsRoute
   '/production': typeof ProductionRoute
@@ -86,6 +95,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/downtime'
+    | '/login'
     | '/machines'
     | '/operators'
     | '/production'
@@ -95,6 +105,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/downtime'
+    | '/login'
     | '/machines'
     | '/operators'
     | '/production'
@@ -104,6 +115,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/downtime'
+    | '/login'
     | '/machines'
     | '/operators'
     | '/production'
@@ -114,6 +126,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   DowntimeRoute: typeof DowntimeRoute
+  LoginRoute: typeof LoginRoute
   MachinesRoute: typeof MachinesRoute
   OperatorsRoute: typeof OperatorsRoute
   ProductionRoute: typeof ProductionRoute
@@ -135,6 +148,13 @@ declare module '@tanstack/react-router' {
       path: '/downtime'
       fullPath: '/downtime'
       preLoaderRoute: typeof DowntimeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/machines': {
@@ -178,6 +198,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   DowntimeRoute: DowntimeRoute,
+  LoginRoute: LoginRoute,
   MachinesRoute: MachinesRoute,
   OperatorsRoute: OperatorsRoute,
   ProductionRoute: ProductionRoute,

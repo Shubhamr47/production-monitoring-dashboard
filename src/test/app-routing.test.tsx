@@ -15,9 +15,9 @@ describe("App routing", () => {
     expect(matches.at(-1)?.routeId).not.toBe(rootRouteId);
   });
 
-  it("matches all 7 required dashboard routes", () => {
+  it("matches the dashboard routes and the login page", () => {
     const router = createRouter({ routeTree, context: { queryClient: new QueryClient() } });
-    const routes = ["/", "/production", "/machines", "/downtime", "/quality", "/operators", "/reports"];
+    const routes = ["/", "/login", "/production", "/machines", "/downtime", "/quality", "/operators", "/reports"];
 
     routes.forEach((path) => {
       const matches = router.matchRoutes(path);
